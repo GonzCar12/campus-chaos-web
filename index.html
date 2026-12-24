@@ -191,10 +191,24 @@ input {
 			<div id="status-notice"></div>
 		</div>
 
-		<script src="index.js"></script>
+		<script>
+// The smoother engine (threads: loading happens beside the game instead of holding a frame up).
+// On trial: only with ?smooth=1 in the address, on a computer with 4+ cores, where the server
+// sends the headers browsers want for threads (the PC server does, GitHub Pages can't).
+// Anywhere else, and after a start that failed, the ordinary engine runs.
+window.ccSmooth = (function () {
+	const phone = /Android|iP(hone|ad|od)/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+	return new URLSearchParams(location.search).get('smooth') === '1' && !phone && window.crossOriginIsolated === true
+		&& typeof SharedArrayBuffer !== 'undefined' && (navigator.hardwareConcurrency || 1) >= 4;
+}());
+// Godot's loader never reports a failed engine download itself: it only shows up here.
+if (window.ccSmooth) window.addEventListener('unhandledrejection', () => { if (!window.ccStarted) location.replace(location.pathname); });
+document.write('<script src="' + (window.ccSmooth ? 'index.t.js' : 'index.js') + '"><\/script>');
+		</script>
 		<script>
 const GODOT_CONFIG = {"args":[],"canvasResizePolicy":2,"emscriptenPoolSize":8,"ensureCrossOriginIsolationHeaders":true,"executable":"index","experimentalVK":false,"fileSizes":{"index.pck":423929336,"index.wasm":39514754},"focusCanvas":true,"gdextensionLibs":[],"godotPoolSize":4};
-const GODOT_THREADS_ENABLED = false;
+const GODOT_THREADS_ENABLED = window.ccSmooth;
+if (window.ccSmooth) { GODOT_CONFIG.executable = 'index.t'; GODOT_CONFIG.fileSizes['index.t.wasm'] = 38820072; }
 // Phones and tablets: let the on-screen keyboard open for text boxes (login, chat).
 GODOT_CONFIG.experimentalVK = ('ontouchstart' in window) || navigator.maxTouchPoints > 0;
 const engine = new Engine(GODOT_CONFIG);
@@ -453,14 +467,17 @@ const engine = new Engine(GODOT_CONFIG);
 					engine.copyToFS('/ota_web/patch.json', new TextEncoder().encode(JSON.stringify(upd.info)));
 				}
 			}).then(() => engine.start({
-				'args': ['--main-pack', '/campus.pck'],
+				'args': ['--main-pack', '/campus.pck'].concat(window.ccSmooth ? ['--audio-output-latency', '800'] : []),
 				'onProgress': showProgress,
 			}));
 		}).then(() => {
 			campusItemPacks();
 			window.ccStarted = true; { const b = document.getElementById('cc-logbtn'); if (b) b.style.display = 'none'; }
 			setStatusMode('hidden');
-		}, displayFailureNotice);
+		}, (err) => {
+			if (window.ccSmooth) { console.error(err); location.replace(location.pathname); return; }   // the ordinary engine instead
+			displayFailureNotice(err);
+		});
 	}
 }());
 		</script>
