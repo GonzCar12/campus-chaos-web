@@ -261,6 +261,8 @@ const engine = new Engine(GODOT_CONFIG);
 			cache = await caches.open(cacheName);
 			for (const old of await caches.keys()) if (old.startsWith('campus-chaos-z') && old !== cacheName) await caches.delete(old);
 		} catch (e) { cache = null; }
+		// The update is looked for now, not after this: on a return visit it is in before the game is unpacked.
+		const update = campusPatch(list.web_base || 0);
 		const out = new Uint8Array(list.size);
 		let at = 0;
 		for (const part of list.parts) {
@@ -287,6 +289,7 @@ const engine = new Engine(GODOT_CONFIG);
 		}
 		if (at !== list.size) throw new Error('The game download was incomplete. Reload the page to try again.');
 		out.webBase = list.web_base || 0;
+		out.update = update;
 		return out;
 	}
 
@@ -365,32 +368,207 @@ const engine = new Engine(GODOT_CONFIG);
 		state.done = true;
 	}
 
-	// The newest web update (the same patches phones get, made for this build): fetched before
+	// ---- Updates -------------------------------------------------------------------------
+	// The newest web update (the same patches phones get, made for this build) is fetched before
 	// the game starts and kept in the browser's cache, then handed to the game, which checks its
-	// signature and mounts it (scripts/ota.gd). Any problem: start without it.
-	async function campusPatch(webBase) {
-		try {
-			const api = 'https://campus-chaos-api.onrender.com';
-			const info = await (await fetch(api + '/v1/ota/latest?base=' + webBase + '&patch=0&platform=web', { cache: 'no-store' })).json();
-			if (!info || !(info.patch > 0) || !info.url) return null;
-			const key = 'patch-' + webBase + '-' + info.patch + '-' + info.sha256;
-			let cache = null;
-			try { cache = await caches.open('campus-chaos-patches'); } catch (e) { cache = null; }
-			let res = cache ? await cache.match(key) : null;
-			if (!res) {
-				res = await fetch(info.url.startsWith('/') ? api + info.url : info.url);
-				if (!res.ok) return null;
-				const buf = await res.arrayBuffer();
-				if (cache) {
-					for (const old of await cache.keys()) await cache.delete(old);
-					await cache.put(key, new Response(buf));
-				}
-				return { info: info, bytes: new Uint8Array(buf) };
-			}
-			return { info: info, bytes: new Uint8Array(await res.arrayBuffer()) };
-		} catch (e) {
-			return null;
+	// signature and mounts it (scripts/ota.gd).
+	// Small updates (2026-12-26): the server is told which update file this browser has (its
+	// SHA-256) and answers with only what changed since then ("delta", ~0.1 MB instead of ~13; server
+	// app/ota_delta.py). The whole new file is put together here and must have the SHA-256 the
+	// server names, or the whole file is downloaded as before; the game then checks that SHA-256
+	// and the owner's signature itself, as always. While playing, the page looks every few minutes
+	// and keeps the small file for the next visit (campusWatch).
+	// In the cache "campus-chaos-patches": patch-<base>-<number>-<sha> (the file; the same name the
+	// page has always used), info-<base>-<sha> (what the server said about it: signature, notes)
+	// and delta-<from sha>-<to sha> (a small update fetched while playing).
+	const PATCH_CACHE = 'campus-chaos-patches';
+	const LOOK_EVERY = window.ccLookEvery || 300000;
+	const SMALL_WHILE_PLAYING = 8 * 1024 * 1024;   // anything bigger waits for the next visit
+	const canCheck = !!(window.crypto && crypto.subtle);   // (not on a plain http address on the home network)
+
+	const nameOf = (req) => new URL(req.url).pathname.split('/').pop();
+	const fromCache = async (cache, key) => { try { return cache ? (await cache.match(key)) || null : null; } catch (e) { return null; } };
+
+	async function sumOf(bytes) {
+		if (!canCheck) return '';
+		return Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', bytes)), (b) => b.toString(16).padStart(2, '0')).join('');
+	}
+
+	// fetch() that gives up when no byte has come for a while (a dead line would hang the loading
+	// screen), and tries once more when the line dropped.
+	async function fetchBytes(url, options, quiet) {
+		try { return await fetchOnce(url, options, quiet); } catch (e) {
+			if (e && /^answer/.test(e.message)) throw e;
+			await new Promise((r) => setTimeout(r, 500));
+			return fetchOnce(url, options, quiet);
 		}
+	}
+
+	async function fetchOnce(url, options, quiet) {
+		const stop = new AbortController();
+		let timer = 0;
+		const alive = () => { clearTimeout(timer); timer = setTimeout(() => stop.abort(), quiet); };
+		alive();
+		try {
+			const res = await fetch(url, Object.assign({ signal: stop.signal }, options));
+			if (!res.ok) throw new Error('answer ' + res.status);
+			const reader = res.body.getReader(), pieces = [];
+			let size = 0;
+			for (;;) {
+				const step = await reader.read();
+				if (step.done) break;
+				alive(); pieces.push(step.value); size += step.value.length;
+			}
+			const out = new Uint8Array(size);
+			let at = 0;
+			for (const piece of pieces) { out.set(piece, at); at += piece.length; }
+			return out;
+		} finally { clearTimeout(timer); }
+	}
+
+	function campusApi() {
+		const api = 'https://campus-chaos-api.onrender.com';
+		return api;
+	}
+
+	async function latestUpdate(webBase, kept) {
+		const url = campusApi() + '/v1/ota/latest?base=' + webBase + '&patch=' + (kept ? kept.patch : 0) + '&platform=web&have=' + (kept && canCheck ? kept.sha : '');
+		return JSON.parse(new TextDecoder().decode(await fetchBytes(url, { cache: 'no-store' }, 10000)));
+	}
+
+	const fullUrl = (url) => (url.startsWith('/') ? campusApi() + url : url);
+
+	// The update file this browser has for this build ({key, patch, sha}), or null.
+	async function keptPatch(cache, webBase) {
+		let best = null;
+		try {
+			for (const req of cache ? await cache.keys() : []) {
+				const m = nameOf(req).match(/^patch-(\d+)-(\d+)-([0-9a-f]{64})$/);
+				if (m && +m[1] === webBase && (!best || +m[2] > best.patch)) best = { key: m[0], patch: +m[2], sha: m[3] };
+			}
+		} catch (e) { /* no cache: as on a first visit */ }
+		return best;
+	}
+
+	// Puts the new file together from the old one and the small update ("CCD1", see ota_delta.py).
+	async function rebuild(old, small, info) {
+		const view = new DataView(small.buffer, small.byteOffset, small.byteLength);
+		if (view.getUint32(0) !== 0x43434431) throw new Error('not a small update');
+		const n = view.getUint32(4, true);
+		const head = JSON.parse(new TextDecoder().decode(small.subarray(8, 8 + n)));
+		if (head.new_sha !== info.sha256 || head.new_size !== info.size) throw new Error('for another update');
+		const fresh = new Uint8Array(await new Response(new Blob([small.subarray(8 + n)]).stream().pipeThrough(new DecompressionStream('gzip'))).arrayBuffer());
+		const out = new Uint8Array(head.new_size);
+		let at = 0, used = 0;
+		for (const op of head.ops) {
+			const size = op[0] === 0 ? op[2] : op[1];
+			const piece = op[0] === 0 ? old.subarray(op[1], op[1] + size) : fresh.subarray(used, used + size);
+			if (piece.length !== size) throw new Error('does not fit the file here');
+			out.set(piece, at); at += size;
+			if (op[0] !== 0) used += size;
+		}
+		if (at !== out.length || await sumOf(out) !== info.sha256) throw new Error('came out different');
+		return out;
+	}
+
+	// Keeps the file for the next visit. The old one goes only once the new one is in; when both
+	// don't fit (iPhones give a page little room), the old one goes first. Never stops the game.
+	async function keepPatch(cache, webBase, info, bytes) {
+		if (!cache) return;
+		const key = 'patch-' + webBase + '-' + info.patch + '-' + info.sha256, about = 'info-' + webBase + '-' + info.sha256;
+		const tidy = async () => { for (const req of await cache.keys()) if (nameOf(req) !== key && nameOf(req) !== about) await cache.delete(req); };
+		const put = async () => { await cache.put(key, new Response(bytes)); await cache.put(about, new Response(JSON.stringify(info))); };
+		try {
+			try { await put(); } catch (e) { await tidy(); await put(); }
+			await tidy();
+		} catch (e) { console.warn('Update: could not be kept for the next visit', e && e.message); }
+	}
+
+	function reportUpdate(webBase, info, event) {
+		try { fetch(campusApi() + '/v1/ota/report', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ base: webBase, patch: info.patch, event: event, platform: 'web' }) }).catch(() => {}); } catch (e) { /* only a count */ }
+	}
+
+	// The update to start with: {info, bytes}, or null (start without one).
+	async function campusPatch(webBase) {
+		let cache = null, kept = null, info = null;
+		const read = async (one) => {   // the kept file, if it is still whole
+			try {
+				const res = await fromCache(cache, one.key);
+				const bytes = res ? new Uint8Array(await res.arrayBuffer()) : null;
+				return bytes && (!canCheck || await sumOf(bytes) === one.sha) ? bytes : null;
+			} catch (e) { return null; }   // (the browser can't read its own copy: as if there were none)
+		};
+		const keptOne = async () => {   // the server can't be asked, or its file doesn't arrive: what we have
+			try {
+				const about = kept ? await fromCache(cache, 'info-' + webBase + '-' + kept.sha) : null;
+				const bytes = about ? await read(kept) : null;
+				return bytes ? { info: await about.json(), bytes: bytes } : null;
+			} catch (e) { return null; }
+		};
+		try { cache = await caches.open(PATCH_CACHE); } catch (e) { cache = null; }
+		kept = await keptPatch(cache, webBase);
+		try { info = await latestUpdate(webBase, kept); } catch (e) { console.warn('Update: no answer', e && e.message); return keptOne(); }
+		if (!info || !(info.patch > 0) || !info.url) return null;
+		try {
+			let old = kept ? await read(kept) : null;
+			if (old && kept.sha === info.sha256) {
+				if (!await fromCache(cache, 'info-' + webBase + '-' + kept.sha)) keepPatch(cache, webBase, info, old);
+				return { info: info, bytes: old };
+			}
+			if (old && info.delta && canCheck) {
+				try {
+					const waiting = await fromCache(cache, 'delta-' + kept.sha + '-' + info.sha256);
+					const small = waiting ? new Uint8Array(await waiting.arrayBuffer()) : await fetchBytes(fullUrl(info.delta.url), { cache: 'no-store' }, 20000);
+					const bytes = await rebuild(old, small, info);
+					console.log('Update ' + info.patch + ': ' + small.length + ' bytes' + (waiting ? ' (fetched while playing)' : '') + ' instead of ' + info.size);
+					keepPatch(cache, webBase, info, bytes);
+					reportUpdate(webBase, info, 'small');
+					return { info: info, bytes: bytes };
+				} catch (e) {
+					console.warn('Update: the small one did not work out', e && e.message);
+					reportUpdate(webBase, info, 'small_failed');
+				}
+			}
+			old = null;
+			let bytes = null;
+			for (const how of ['default', 'reload']) {
+				bytes = await fetchBytes(fullUrl(info.url), { cache: how }, 30000);
+				if (!canCheck || await sumOf(bytes) === info.sha256) break;
+				bytes = null;
+			}
+			if (!bytes) throw new Error('the file is damaged');
+			keepPatch(cache, webBase, info, bytes);
+			return { info: info, bytes: bytes };
+		} catch (e) {
+			console.warn('Update: could not be fetched', e && e.message);
+			return kept && kept.patch < info.patch ? keptOne() : null;   // (never one the server took back)
+		}
+	}
+
+	// While playing: a new small update is fetched quietly and only put away; the next visit puts
+	// it together before the game starts (doing that here would need twice the file in memory).
+	function campusWatch(webBase) {
+		if (!canCheck || !window.caches) return;
+		let last = Date.now(), busy = false;
+		const look = async () => {
+			if (busy || document.hidden) return;
+			busy = true; last = Date.now();
+			try {
+				const cache = await caches.open(PATCH_CACHE), kept = await keptPatch(cache, webBase);
+				if (!kept) return;
+				const info = await latestUpdate(webBase, kept);
+				if (!(info.patch > 0) || info.sha256 === kept.sha || !info.delta || !(info.delta.size <= SMALL_WHILE_PLAYING)) return;
+				const key = 'delta-' + kept.sha + '-' + info.sha256;
+				if (await cache.match(key)) return;
+				const small = await fetchBytes(fullUrl(info.delta.url), { cache: 'no-store' }, 30000);
+				if (small.length !== info.delta.size) return;
+				await cache.put(key, new Response(small));
+				for (const req of await cache.keys()) if (nameOf(req).startsWith('delta-') && nameOf(req) !== key) await cache.delete(req);
+				console.log('Update ' + info.patch + ': ' + small.length + ' bytes fetched for the next visit');
+			} catch (e) { /* next time */ } finally { busy = false; }
+		};
+		setInterval(look, LOOK_EVERY);
+		document.addEventListener('visibilitychange', () => { if (!document.hidden && Date.now() - last > 60000) look(); });
 	}
 
 	const missing = Engine.getMissingFeatures({
@@ -430,6 +608,7 @@ const engine = new Engine(GODOT_CONFIG);
 		}
 	} else {
 		setStatusMode('progress');
+		let webBase = 0;
 		const showProgress = function (current, total) {
 			if (current > 0 && total > 0) { statusProgress.value = current; statusProgress.max = total; }
 			else { statusProgress.removeAttribute('value'); statusProgress.removeAttribute('max'); }
@@ -443,7 +622,8 @@ const engine = new Engine(GODOT_CONFIG);
 		}()).then(() => campusPack(showProgress)).then((pack) => {
 			// init + preloadFile(buffer) + start = startGame without a second copy of the pack.
 			const exe = GODOT_CONFIG['executable'];
-			return Promise.all([engine.init(exe), campusPatch(pack.webBase), campusBootPacks()]).then((got) => {
+			return Promise.all([engine.init(exe), pack.update, campusBootPacks()]).then((got) => {
+				webBase = pack.webBase;
 				engine.copyToFS('/campus.pck', pack);
 				pack = null;
 				for (const boot of got[2]) engine.copyToFS('/boot/' + boot.file, boot.bytes);
@@ -458,6 +638,7 @@ const engine = new Engine(GODOT_CONFIG);
 			}));
 		}).then(() => {
 			campusItemPacks();
+			campusWatch(webBase);
 			window.ccStarted = true; { const b = document.getElementById('cc-logbtn'); if (b) b.style.display = 'none'; }
 			setStatusMode('hidden');
 		}, displayFailureNotice);
