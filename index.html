@@ -191,7 +191,170 @@ input {
 			<div id="status-notice"></div>
 		</div>
 
-		<script src="index.js"></script>
+		<script src="index.js?v=2"></script>
+		<script>
+// Campus Chaos: the game's files stay on the device's disk instead of in memory (2026-12-27).
+// Safari ends a page that uses too much memory (on the lift the game fell back to the start). The whole
+// game (136 MB), its update and every pack (270 MB) used to lie in memory for as long as one played.
+// Here a worker writes them to the browser's private disk space (OPFS) as they arrive, and the engine reads
+// the bit it wants through ccRead (index.js: two small changes marked "ccRead"). Where that can't be done
+// (private window, no room, an old browser) everything goes as before: ccStore.open() gives null.
+(function () {
+	const CHUNK = 262144, KEEP = 32;                  // 8 MB of the last read pieces, for all files together
+	const DIR = 'cc-files';
+	const worker = `
+	let dir = null;
+	const inDir = async () => dir || (dir = await (await navigator.storage.getDirectory()).getDirectoryHandle('${DIR}', { create: true }));
+	const jobs = {
+		async list() { const d = await inDir(), out = []; for await (const [n, h] of d.entries()) if (h.kind === 'file') out.push([n, (await h.getFile()).size]); return out; },
+		async drop(m) { const d = await inDir(); for (const n of m.names) { try { await d.removeEntry(n + '.ok'); } catch (e) {} try { await d.removeEntry(n); } catch (e) {} } },
+		// The parts of a file, one after the other; "gzip": unpacked on the way. Nothing is ever whole in memory.
+		async fill(m, tell) {
+			const d = await inDir();
+			try { await d.removeEntry(m.name + '.ok'); } catch (e) {}
+			const h = await (await d.getFileHandle(m.name, { create: true })).createSyncAccessHandle();
+			let at = 0;
+			try {
+				await h.truncate(0);
+				if (m.bytes) { h.write(m.bytes, { at: 0 }); at = m.bytes.length; }
+				for (const url of m.urls || []) {
+					let res = null;
+					if (m.cache) { try { res = await (await caches.open(m.cache)).match(url); } catch (e) {} }
+					if (!res) res = await fetch(url);
+					if (!res.ok) throw new Error('Could not download the game (' + url.split('/').pop() + ': ' + res.status + ')');
+					const reader = (m.gzip ? res.body.pipeThrough(new DecompressionStream('gzip')) : res.body).getReader();
+					for (;;) { const s = await reader.read(); if (s.done) break; if (h.write(s.value, { at: at }) !== s.value.length) throw new Error('no room'); at += s.value.length; tell(at); }
+				}
+				await h.flush();
+			} finally { await h.close(); }
+			if (at !== m.size) throw new Error('The game download was incomplete. Reload the page to try again.');
+			const ok = await (await d.getFileHandle(m.name + '.ok', { create: true })).createSyncAccessHandle();
+			ok.write(new Uint8Array([1]), { at: 0 }); await ok.flush(); await ok.close();
+		},
+	};
+	let line = Promise.resolve();                     // one job at a time
+	onmessage = (e) => { const m = e.data; line = line.then(async () => {
+		try { postMessage({ id: m.id, done: await jobs[m.what](m, (at) => postMessage({ id: m.id, at: at })) }); }
+		catch (x) { postMessage({ id: m.id, error: String(x && x.message || x) }); }
+	}); };`;
+
+	const pieces = new Map();                         // "file number:piece" -> Uint8Array, the oldest first
+	const open = [];                                  // every file the engine has
+	let count = 0;
+
+	function readNow(file, from, to) {                // on the spot: the engine can't wait
+		const url = URL.createObjectURL(file.slice(from, to));
+		try {
+			const x = new XMLHttpRequest();
+			x.open('GET', url, false);
+			x.overrideMimeType('text/plain; charset=x-user-defined');
+			x.send();
+			const t = x.responseText, n = t.length, out = new Uint8Array(n);
+			if (n !== to - from) throw new Error('short read');
+			for (let i = 0; i < n; i++) out[i] = t.charCodeAt(i);     // (the low byte is the byte)
+			return out;
+		} finally { URL.revokeObjectURL(url); }
+	}
+
+	class Lazy {
+		constructor(name, file) { this.name = name; this.file = file; this.size = file.size; this.no = count++; }
+		piece(i) {
+			const key = this.no + ':' + i;
+			let p = pieces.get(key);
+			if (p) { pieces.delete(key); pieces.set(key, p); return p; }
+			const from = i * CHUNK, to = Math.min(this.size, from + CHUNK);
+			try { p = readNow(this.file, from, to); } catch (e) { p = readNow(this.file, from, to); }
+			store.reads++;
+			pieces.set(key, p);
+			if (pieces.size > KEEP) pieces.delete(pieces.keys().next().value);
+			return p;
+		}
+		// What index.js asks: copy up to length bytes from position into buffer at offset.
+		ccRead(buffer, offset, length, position) {
+			let left = Math.min(length, this.size - position), done = 0;
+			try {
+				while (left > 0) {
+					const i = Math.floor(position / CHUNK), at = position - i * CHUNK, p = this.piece(i);
+					const n = Math.min(left, p.length - at);
+					buffer.set(at === 0 && n === p.length ? p : p.subarray(at, at + n), offset);
+					offset += n; position += n; left -= n; done += n;
+				}
+			} catch (e) { console.error('Reading ' + this.name + ' failed', e && e.message); again(); }
+			return done;
+		}
+	}
+
+	// Back from another app the browser may have let go of its hold on the files: take hold again.
+	let holding = false;
+	async function again() {
+		if (holding || !store.dir) return;
+		holding = true;
+		try { for (const l of open) l.file = await (await store.dir.getFileHandle(l.name)).getFile(); } catch (e) { console.warn('Files', e && e.message); }
+		holding = false;
+	}
+	document.addEventListener('visibilitychange', () => { if (!document.hidden) again(); });
+
+	const store = window.ccStore = {
+		reads: 0, dir: null, have: null, w: null, next: 0, waiting: new Map(),
+		ask(what, more, tell, give) {
+			return new Promise((resolve, reject) => { const id = ++store.next; store.waiting.set(id, { resolve, reject, tell }); store.w.postMessage(Object.assign({ id: id, what: what }, more), give || []); });
+		},
+		// True when files can live on the disk here (tried out with a small one).
+		async open() {
+			try {
+				if (!navigator.storage || !navigator.storage.getDirectory || typeof Worker === 'undefined' || typeof DecompressionStream === 'undefined') return false;
+				store.w = new Worker(URL.createObjectURL(new Blob([worker], { type: 'text/javascript' })));
+				store.w.onmessage = (e) => {
+					const m = e.data, one = store.waiting.get(m.id);
+					if (!one) return;
+					if (m.at !== undefined) { if (one.tell) one.tell(m.at); return; }
+					store.waiting.delete(m.id);
+					if (m.error !== undefined) one.reject(new Error(m.error)); else one.resolve(m.done);
+				};
+				const slow = new Promise((_, no) => setTimeout(() => no(new Error('no answer')), 8000));
+				await Promise.race([slow, (async () => {
+					const test = new Uint8Array(CHUNK + 777);
+					for (let i = 0; i < test.length; i++) test[i] = (i * 31 + (i >> 8)) & 255;
+					await store.ask('fill', { name: 'try', bytes: test, size: test.length });
+					store.dir = await (await navigator.storage.getDirectory()).getDirectoryHandle(DIR);
+					const l = new Lazy('try', await (await store.dir.getFileHandle('try')).getFile());
+					const back = new Uint8Array(test.length);
+					if (l.ccRead(back, 0, back.length, 0) !== back.length) throw new Error('read');
+					for (let i = 0; i < back.length; i++) if (back[i] !== test[i]) throw new Error('other bytes at ' + i);
+					pieces.clear(); store.reads = 0;
+					store.have = new Map(await store.ask('list', {}));
+				})()]);
+				try { if (navigator.storage.persist && !/firefox/i.test(navigator.userAgent)) navigator.storage.persist(); } catch (e) {}   // (Firefox would ask the player)
+				return true;
+			} catch (e) {
+				console.warn('Files stay in memory here:', e && e.message);
+				if (store.w) store.w.terminate();
+				store.w = null; store.dir = null;
+				return false;
+			}
+		},
+		has(name, size) { return !!store.have && store.have.get(name) === size && store.have.has(name + '.ok'); },
+		// Throws away the files of this kind that aren't one of these (old builds).
+		async tidy(kind, names) {
+			const keep = new Set(names), gone = [];
+			for (const n of store.have.keys()) if (n.startsWith(kind) && !n.endsWith('.ok') && !keep.has(n)) gone.push(n);
+			if (gone.length) { await store.ask('drop', { names: gone }); for (const n of gone) { store.have.delete(n); store.have.delete(n + '.ok'); } }
+		},
+		// The file, from the disk; when it isn't there yet it is fetched (urls) or written (bytes) first.
+		async file(name, size, from, tell) {
+			if (!store.has(name, size)) {
+				try { await store.ask('fill', Object.assign({ name: name, size: size }, from), tell); }
+				catch (e) { await store.ask('drop', { names: [name] }).catch(() => {}); throw e; }
+				store.have.set(name, size); store.have.set(name + '.ok', 1);
+			}
+			const l = new Lazy(name, await (await store.dir.getFileHandle(name)).getFile());
+			if (l.size !== size) throw new Error(name + ' is damaged');
+			open.push(l);
+			return l;
+		},
+	};
+}());
+		</script>
 		<script>
 const GODOT_CONFIG = {"args":[],"canvasResizePolicy":2,"emscriptenPoolSize":8,"ensureCrossOriginIsolationHeaders":true,"executable":"index","experimentalVK":false,"fileSizes":{"index.pck":423929336,"index.wasm":39514754},"focusCanvas":true,"gdextensionLibs":[],"godotPoolSize":4};
 const GODOT_THREADS_ENABLED = false;
@@ -252,9 +415,13 @@ const engine = new Engine(GODOT_CONFIG);
 	// downloads them. Memory matters on phones (Safari reloads a tab that uses too much, which
 	// looks like endless loading): the parts are unpacked straight into ONE buffer of the final
 	// size, handed to the engine as its main pack, and dropped once the engine has copied it in.
+	let onDisk = false;
 	async function campusPack(onProgress) {
 		const phone = /Android|iP(hone|ad|od)/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
 		const list = await (await fetch(phone ? 'parts_mobile.json' : 'parts.json', { cache: 'no-store' })).json();
+		// Safari and phone browsers: on the disk, not in memory (ccStore above).
+		const safari = /^((?!chrome|chromium|android|crios|fxios|edg).)*safari/i.test(navigator.userAgent);
+		onDisk = (phone || safari || /[?&]disk=1/.test(location.search)) && !/[?&]disk=0/.test(location.search) && await ccStore.open();
 		const cacheName = 'campus-chaos-z' + list.build;
 		let cache = null;
 		try {
@@ -263,6 +430,18 @@ const engine = new Engine(GODOT_CONFIG);
 		} catch (e) { cache = null; }
 		// The update is looked for now, not after this: on a return visit it is in before the game is unpacked.
 		const update = campusPatch(list.web_base || 0);
+		if (onDisk) {
+			try {
+				const name = 'main-' + list.build + '.pck';
+				await ccStore.tidy('main-', [name]);
+				const file = await ccStore.file(name, list.size, { gzip: true, cache: cacheName, urls: list.parts.map((part) => new URL(part.file, location.href).href) }, (at) => onProgress(at, list.size));
+				onProgress(list.size, list.size);
+				caches.delete(cacheName).catch(() => {});       // (the zipped copy of before)
+				file.webBase = list.web_base || 0;
+				file.update = update;
+				return file;
+			} catch (e) { console.warn('Files stay in memory:', e && e.message); onDisk = false; }
+		}
 		const out = new Uint8Array(list.size);
 		let at = 0;
 		for (const part of list.parts) {
@@ -342,10 +521,17 @@ const engine = new Engine(GODOT_CONFIG);
 			const want = new Set(list.packs.map((pack) => new URL(key(pack), location.href).href));
 			for (const req of await cache.keys()) if (!want.has(req.url)) await cache.delete(req);
 		} catch (e) { cache = null; }
+		const diskName = (pack) => 'pack-' + pack.file + '-' + (pack.hash || pack.size);
+		if (onDisk) await ccStore.tidy('pack-', list.packs.map(diskName)).catch(() => {});
 		for (const pack of list.packs) {
 			let bytes = null;
 			for (let attempt = 0; attempt < 4 && !bytes; attempt++) {
 				try {
+					if (onDisk && attempt < 2) {             // (no room on the disk: into memory, as before)
+						bytes = await ccStore.file(diskName(pack), pack.size, { cache: 'cc-packs', urls: [new URL(key(pack), location.href).href] });
+						if (cache) cache.delete(key(pack)).catch(() => {});
+						break;
+					}
 					let res = cache ? await cache.match(key(pack)) : null;
 					if (!res) {
 						res = await fetch(key(pack));
@@ -357,12 +543,13 @@ const engine = new Engine(GODOT_CONFIG);
 					bytes = got;
 				} catch (e) {
 					console.warn('Item pack', e && e.message);
-					if (cache) await cache.delete(key(pack)).catch(() => {});
+					if (cache && !(onDisk && attempt < 2)) await cache.delete(key(pack)).catch(() => {});
 					await new Promise((r) => setTimeout(r, 3000 * (attempt + 1)));
 				}
 			}
 			if (!bytes) continue;
 			engine.copyToFS('/packs/' + pack.file, bytes);
+			bytes = null;
 			state.ready.push('/packs/' + pack.file);
 		}
 		state.done = true;
@@ -624,14 +811,23 @@ const engine = new Engine(GODOT_CONFIG);
 			const exe = GODOT_CONFIG['executable'];
 			return Promise.all([engine.init(exe), pack.update, campusBootPacks()]).then((got) => {
 				webBase = pack.webBase;
+				// Room for the whole game now, while there is next to nothing in it: when the engine's memory
+				// had to grow in the middle of a lift ride, Safari could need it twice over for a moment.
+				if (onDisk) { try { const m = engine.rtenv, p = m._malloc(420 * 1048576); if (p) m._free(p); } catch (e) { console.warn('Memory', e && e.message); } }
 				engine.copyToFS('/campus.pck', pack);
 				pack = null;
 				for (const boot of got[2]) engine.copyToFS('/boot/' + boot.file, boot.bytes);
-				const upd = got[1];
-				if (upd) {
-					engine.copyToFS('/ota_web/patch.pck', upd.bytes);
-					engine.copyToFS('/ota_web/patch.json', new TextEncoder().encode(JSON.stringify(upd.info)));
+				window.ccUpdate = got[1];
+			}).then(async () => {
+				const upd = window.ccUpdate; window.ccUpdate = null;
+				if (!upd) return;
+				let bytes = upd.bytes;
+				if (onDisk) {
+					const name = 'patch-' + webBase + '-' + upd.info.patch + '-' + upd.info.sha256;
+					try { await ccStore.tidy('patch-', [name]); bytes = await ccStore.file(name, bytes.length, { bytes: bytes }); } catch (e) { console.warn('Update stays in memory', e && e.message); }
 				}
+				engine.copyToFS('/ota_web/patch.pck', bytes);
+				engine.copyToFS('/ota_web/patch.json', new TextEncoder().encode(JSON.stringify(upd.info)));
 			}).then(() => engine.start({
 				'args': ['--main-pack', '/campus.pck'],
 				'onProgress': showProgress,
